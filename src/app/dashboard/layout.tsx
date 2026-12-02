@@ -47,7 +47,10 @@ const NAV_ITEMS: NavItem[] = [
     href: '/dashboard/reports',
     label: 'Reports',
     icon: ChartBarIcon,
-    children: [{ href: '/dashboard/reports/labour-vs-chart', label: 'Labour vs Chart' }],
+    children: [
+      { href: '/dashboard/reports/labour-vs-chart', label: 'Labour vs Chart' },
+      { href: '/dashboard/reports/sku-comparison', label: 'SKU Wise Labour Comparison' },
+    ],
   },
   { href: '/dashboard/ask', label: 'Ask MIS', icon: SparklesIcon, permission: 'use_ask_mis' },
   { href: '/dashboard/settings/ai', label: 'AI Settings', icon: Cog6ToothIcon, permission: 'manage_ai_settings' },

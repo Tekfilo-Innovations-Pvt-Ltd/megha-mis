@@ -1,387 +1,548 @@
 'use client';
 
-import { useMemo, useState } from 'react';
-import Link from 'next/link';
+import { useEffect, useMemo, useState } from 'react';
 import { useSession } from 'next-auth/react';
-import { keepPreviousData, useQuery } from '@tanstack/react-query';
-import { CartesianGrid, Legend, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
-import type { LabourDashboard } from '@/lib/labourDashboard';
+import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
+import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
+import { ArrowDownTrayIcon, ChevronRightIcon } from '@heroicons/react/24/outline';
+import type { LabourEarned } from '@/lib/labourEarned';
+import { buildMatrix, monthLabel, periodLabel, type Matrix, type Pair } from '@/lib/labourEarnedMatrix';
 import { fmtDate, fmtNum } from '@/lib/format';
 import { METAL_TYPES } from '@/lib/metalType';
+import { Card, DataAsOf, MultiSelect, PeriodFilter, Section, defaultPeriod, fyLabel, getJson, inputClass, type Period } from '@/components/ReportUi';
 
-// Factory Invoice & Labour vs Chart dashboard (BRD 2026-11-14). Every figure is
-// the Labour vs Chart report's for the same filters; every section links into
-// that report (or the invoice) with the filters carried over.
+// Dashboard: Labour Earned vs Chart Calculated (replaced the Factory Invoice &
+// Labour vs Chart dashboard, 2026-12-02). Across the dashboard companies
+// (src/lib/dashboardCompanies.ts: AAA and RTPHK) — not the sidebar company —
+// filtered by the Company dropdown.
+// Drill-down: Company → Factory → Invoice → Item; every level is the sum of the
+// one below (src/lib/labourEarned.ts).
 
-type Response = LabourDashboard & { chart: { code: string; name: string; currency: string } };
-type Row = { invoiced: number; chart: number; difference: number; differencePct: number | null };
+type Response = LabourEarned & { companyOptions: { id: number; name: string }[]; factoryOptions: { id: number; name: string; companyId: number }[] };
+type Invoice = { invId: number; invNo: string; invDt: string; companyId: number; items: number; compared: number; labour: number; chart: number };
+type Item = {
+  invDetId: number;
+  jewNo: string;
+  skuNo: string | null;
+  bagNo: string | null;
+  productType: string | null;
+  metalType: string;
+  qty: number;
+  compared: boolean;
+  labour: number;
+  chart: number;
+  totalLabour: number;
+};
 
-// Two series, from the validated reference palette (dataviz): invoiced vs chart.
-const INVOICED = '#eb6834';
-const CHART = '#2a78d6';
-const DEFAULT_JOB_CATEGORY = 'Normal';
+// Labour Earned = blue, Chart Calculated = orange; one shade per company / factory.
+const BLUES = ['#1e3a8a', '#2563eb', '#60a5fa', '#1d4ed8', '#93c5fd', '#3b82f6', '#172554', '#bfdbfe'];
+const ORANGES = ['#9a3412', '#ea580c', '#fb923c', '#c2410c', '#fdba74', '#f97316', '#7c2d12', '#fed7aa'];
+const blue = (i: number) => BLUES[i % BLUES.length];
+const orange = (i: number) => ORANGES[i % ORANGES.length];
 
-async function getJson<T>(url: string): Promise<T> {
-  const res = await fetch(url);
-  if (!res.ok) throw new Error((await res.json().catch(() => null))?.message ?? 'Request failed');
-  return res.json();
+const compactFmt = new Intl.NumberFormat('en-IN', { notation: 'compact', maximumFractionDigits: 2 });
+const compact = (n: number) => compactFmt.format(n);
+
+// The hovered segment: month, company / factory, its two amounts.
+function SegmentTooltip({ active, payload, label, names, currency }: { active?: boolean; payload?: { dataKey?: unknown; payload?: Record<string, number> }[]; label?: string; names: Map<number, string>; currency: string }) {
+  if (!active || !payload?.length) return null;
+  const key = String(payload[0].dataKey ?? '');
+  const id = Number(key.slice(2));
+  const row = payload[0].payload ?? {};
+  return (
+    <div className="bg-white border border-slate-200 rounded-lg shadow px-3 py-2 text-xs">
+      <div className="font-semibold text-slate-900">{label ? monthLabel(label) : ''}</div>
+      <div className="text-slate-600 mb-1">{names.get(id)}</div>
+      <div className="tabular-nums">Labour Earned: <b>{fmtNum(row[`L_${id}`] ?? 0)}</b> {currency}</div>
+      <div className="tabular-nums">Chart Calculated: <b>{fmtNum(row[`C_${id}`] ?? 0)}</b> {currency}</div>
+    </div>
+  );
 }
 
-// Last 12 months: the first of the month a year ago → today.
-function defaultFrom() {
-  const d = new Date();
-  return new Date(Date.UTC(d.getUTCFullYear() - 1, d.getUTCMonth(), 1)).toISOString().slice(0, 10);
+const cellText = (p: Pair | null, k: keyof Pair) => (p == null ? <span className="text-slate-300">—</span> : fmtNum(p[k]));
+
+function MatrixTable({ m, onColumn, onCell }: { m: Matrix; onColumn?: (key: number) => void; onCell?: (key: number, month: string) => void }) {
+  const sub = 'w-28 min-w-[7rem] px-2 py-1.5 text-right tabular-nums';
+  const groupBorder = 'border-l border-slate-200';
+  return (
+    <div className="overflow-x-auto">
+      <table className="text-sm border-separate border-spacing-0">
+        <thead className="text-xs text-slate-600">
+          <tr>
+            <th rowSpan={2} className="sticky left-0 z-10 bg-slate-100 w-28 min-w-[7rem] px-2 py-1.5 text-left font-semibold border-b border-slate-200">
+              Month
+            </th>
+            {m.columns.map((c) => (
+              <th key={c.key} colSpan={2} className={`bg-slate-50 px-2 py-1.5 font-semibold text-center ${groupBorder}`}>
+                {onColumn ? (
+                  <button onClick={() => onColumn(c.key)} className="text-amber-700 hover:underline">{c.name}</button>
+                ) : (
+                  c.name
+                )}
+              </th>
+            ))}
+            <th colSpan={2} className={`bg-slate-100 px-2 py-1.5 font-semibold text-center ${groupBorder}`}>Grand Total</th>
+          </tr>
+          <tr>
+            {[...m.columns.map((c) => c.index), -1].map((idx, g) => (
+              <PairHead key={g} idx={idx} className={`${sub} border-b border-slate-200 ${groupBorder} ${idx < 0 ? 'bg-slate-100' : 'bg-slate-50'}`} />
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {m.months.map((month, i) => (
+            <tr key={month} className="hover:bg-amber-50/40">
+              <td className="sticky left-0 z-10 bg-white px-2 py-1.5 font-medium text-slate-700 border-b border-slate-100">{monthLabel(month)}</td>
+              {m.cells[i].map((p, j) => (
+                <PairCells
+                  key={j}
+                  p={p}
+                  className={`${sub} border-b border-slate-100`}
+                  onClick={p && onCell ? () => onCell(m.columns[j].key, month) : undefined}
+                />
+              ))}
+              <PairCells p={m.rowTotals[i]} className={`${sub} border-b border-slate-100 bg-slate-50 font-medium`} />
+            </tr>
+          ))}
+          <tr className="font-semibold">
+            <td className="sticky left-0 z-10 bg-slate-100 px-2 py-1.5 border-t border-slate-300">Total</td>
+            {m.columnTotals.map((p, j) => (
+              <PairCells key={j} p={p} className={`${sub} bg-slate-50 border-t border-slate-300`} />
+            ))}
+            <PairCells p={m.grand} className={`${sub} bg-slate-100 border-t border-slate-300`} />
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  );
 }
 
-const signed = (v: number | null, digits = 1) => (v == null ? '—' : `${v > 0 ? '+' : ''}${fmtNum(v, digits)}%`);
-const diffClass = (v: number | null) => (v == null ? 'text-slate-400' : v > 0 ? 'text-red-700' : v < 0 ? 'text-sky-700' : 'text-slate-700');
-
-function Tile({ label, children, sub, href }: { label: string; children: React.ReactNode; sub?: React.ReactNode; href?: string }) {
-  const body = (
+function PairHead({ idx, className }: { idx: number; className: string }) {
+  return (
     <>
-      <div className="text-xs font-medium text-slate-500 uppercase tracking-wide">{label}</div>
-      <div className="mt-1 text-2xl font-semibold text-slate-900 tabular-nums">{children}</div>
-      {sub && <div className="mt-0.5 text-xs text-slate-500">{sub}</div>}
+      <th className={`${className} font-medium`}>
+        <span className="inline-block h-2 w-2 rounded-sm mr-1" style={{ background: idx < 0 ? '#2563eb' : blue(idx) }} />
+        Labour Earned
+      </th>
+      <th className={`${className.replace('border-l border-slate-200', '')} font-medium`}>
+        <span className="inline-block h-2 w-2 rounded-sm mr-1" style={{ background: idx < 0 ? '#ea580c' : orange(idx) }} />
+        Chart Calc.
+      </th>
     </>
   );
-  const cls = 'block bg-white rounded-xl border border-slate-200 px-4 py-3';
-  return href ? <Link href={href} className={`${cls} hover:border-amber-400`}>{body}</Link> : <div className={cls}>{body}</div>;
 }
 
-function Section({ title, sub, children, action }: { title: string; sub?: string; children: React.ReactNode; action?: React.ReactNode }) {
+function PairCells({ p, className, onClick }: { p: Pair | null; className: string; onClick?: () => void }) {
+  const cls = `${className} ${onClick ? 'cursor-pointer hover:text-amber-700 hover:underline' : ''}`;
   return (
-    <section className="bg-white rounded-xl border border-slate-200 min-w-0">
-      <header className="px-4 py-2.5 border-b border-slate-100 flex items-start justify-between gap-3">
-        <div>
-          <h2 className="font-semibold text-slate-900 text-sm">{title}</h2>
-          {sub && <p className="text-xs text-slate-500">{sub}</p>}
-        </div>
-        {action}
-      </header>
-      <div className="p-4">{children}</div>
-    </section>
+    <>
+      <td className={`${cls} border-l border-slate-200`} onClick={onClick}>{cellText(p, 'labour')}</td>
+      <td className={cls} onClick={onClick}>{cellText(p, 'chart')}</td>
+    </>
   );
 }
-
-// Difference % per item as a bar from zero (right = over chart, left = under),
-// with invoiced vs chart beside it. One hue: the sign and the number carry the meaning.
-function DiffBars<T extends Row>({ rows, label, href, currency }: { rows: T[]; label: (r: T) => string; href: (r: T) => string; currency: string }) {
-  const max = Math.max(10, ...rows.map((r) => Math.abs(r.differencePct ?? 0)));
-  if (rows.length === 0) return <p className="text-sm text-slate-500">Nothing compared for these filters.</p>;
-  return (
-    <table className="w-full text-sm">
-      <thead className="text-xs text-slate-500">
-        <tr>
-          <th className="text-left font-medium pb-1.5" />
-          <th className="text-left font-medium pb-1.5 w-[38%]">Difference % (left = under, right = over chart)</th>
-          <th className="text-right font-medium pb-1.5">Invoiced</th>
-          <th className="text-right font-medium pb-1.5">Chart</th>
-          <th className="text-right font-medium pb-1.5">Difference</th>
-        </tr>
-      </thead>
-      <tbody className="divide-y divide-slate-100">
-        {rows.map((r) => {
-          const v = r.differencePct ?? 0;
-          const w = (Math.abs(v) / max) * 50;
-          return (
-            <tr key={label(r)} className="hover:bg-slate-50">
-              <td className="py-1.5 pr-3">
-                <Link href={href(r)} className="text-amber-700 hover:underline">{label(r)}</Link>
-              </td>
-              <td className="py-1.5 pr-3">
-                <div className="relative h-5" title={`${label(r)}: ${signed(r.differencePct)} (${fmtNum(r.invoiced)} vs ${fmtNum(r.chart)} ${currency})`}>
-                  <div className="absolute inset-y-0 left-1/2 w-px bg-slate-300" />
-                  <div
-                    className="absolute top-0.5 bottom-0.5 rounded-sm"
-                    style={{ background: CHART, width: `${Math.max(w, 0.5)}%`, left: v >= 0 ? '50%' : `${50 - w}%` }}
-                  />
-                  <span className={`absolute top-0 text-xs font-medium tabular-nums ${diffClass(r.differencePct)}`} style={v >= 0 ? { left: `calc(${50 + w}% + 4px)` } : { right: `calc(${50 + w}% + 4px)` }}>
-                    {signed(r.differencePct)}
-                  </span>
-                </div>
-              </td>
-              <td className="py-1.5 text-right tabular-nums">{fmtNum(r.invoiced, 0)}</td>
-              <td className="py-1.5 text-right tabular-nums">{fmtNum(r.chart, 0)}</td>
-              <td className={`py-1.5 text-right tabular-nums ${diffClass(r.difference)}`}>{fmtNum(r.difference, 0)}</td>
-            </tr>
-          );
-        })}
-      </tbody>
-    </table>
-  );
-}
-
-const Amounts = ({ list }: { list: { currency: string; amount: number }[] }) =>
-  list.length === 0 ? <>—</> : <>{list.map((a) => <span key={a.currency} className="block">{fmtNum(a.amount, 0)} <span className="text-sm font-normal text-slate-500">{a.currency}</span></span>)}</>;
 
 export default function DashboardPage() {
-  const companyId = useSession().data?.user?.companyId ?? null;
-  const [from, setFrom] = useState(defaultFrom);
-  const [to, setTo] = useState('');
-  const [factory, setFactory] = useState('');
-  const [productType, setProductType] = useState('');
-  const [jobCategory, setJobCategory] = useState(DEFAULT_JOB_CATEGORY);
-  const [metalType, setMetalType] = useState(''); // '' = all metal types
+  const session = useSession().data;
 
-  const filters = useMemo(
-    () => Object.fromEntries(Object.entries({ from, to, factory, productType, jobCategory, metalType }).filter(([, v]) => v !== '')),
-    [from, to, factory, productType, jobCategory, metalType],
-  );
-  const query = new URLSearchParams(filters).toString();
+  // A financial year (whole months, from / to = yyyy-mm) or Custom (any dates, yyyy-mm-dd).
+  const [period, setPeriod] = useState<Period>(defaultPeriod);
+  const { fy, from, to } = period;
+  const [companies, setCompanies] = useState<number[]>([]);
+  const [factories, setFactories] = useState<number[]>([]);
+  const [metalType, setMetalType] = useState('');
+  // Drill-down below the filters: company → factory (+ month) → invoice.
+  const [drillCompany, setDrillCompany] = useState<number | null>(null);
+  const [drillFactory, setDrillFactory] = useState<{ id: number; month: string | null } | null>(null);
+  const [drillInvoice, setDrillInvoice] = useState<{ invId: number; invNo: string } | null>(null);
+
+  // One company in the Company filter = its factory view.
+  const company = companies.length === 1 ? companies[0] : drillCompany;
+  const clearDrill = () => {
+    setDrillCompany(null);
+    setDrillFactory(null);
+    setDrillInvoice(null);
+  };
+
+  const reset = () => {
+    setPeriod(defaultPeriod());
+    setCompanies([]);
+    setFactories([]);
+    setMetalType('');
+    clearDrill();
+  };
+
+  const params = useMemo(() => {
+    const p = new URLSearchParams({ from, to });
+    if (companies.length) p.set('companies', companies.join(','));
+    if (factories.length) p.set('factories', factories.join(','));
+    if (metalType) p.set('metalType', metalType);
+    return p.toString();
+  }, [from, to, companies, factories, metalType]);
+
   const q = useQuery({
-    queryKey: ['dashboard-labour', companyId, query],
-    queryFn: () => getJson<Response>(`/api/dashboard/labour?${query}`),
-    enabled: companyId != null,
+    queryKey: ['labour-earned', params],
+    queryFn: () => getJson<Response>(`/api/dashboard/labour-earned?${params}`),
+    enabled: !!session,
     placeholderData: keepPreviousData,
   });
   const d = q.data;
-  const cur = d?.chart.currency ?? '';
+  const queryClient = useQueryClient();
+  const [refreshing, setRefreshing] = useState(false);
+  // Reload from the ERP instead of the server's cached data.
+  const refresh = async () => {
+    setRefreshing(true);
+    try {
+      queryClient.setQueryData(['labour-earned', params], await getJson<Response>(`/api/dashboard/labour-earned?${params}&refresh=1`));
+      await queryClient.invalidateQueries({ queryKey: ['labour-earned-invoices'] });
+    } finally {
+      setRefreshing(false);
+    }
+  };
+  const currency = d?.currencies.join(' / ') ?? '';
+  // The dashboard's companies (src/lib/dashboardCompanies.ts) the user may access.
+  const companyOptions = useMemo(() => d?.companyOptions ?? [], [d]);
 
-  // A link into the Labour vs Chart report with these filters (+ more).
-  const report = (extra: Record<string, string> = {}) => {
-    // jobCategory '' = all categories (the report would otherwise start on Normal).
-    const p = new URLSearchParams({ jobCategory: '', ...filters, ...extra });
-    return `/dashboard/reports/labour-vs-chart?${p}`;
+  const invoicesQ = useQuery({
+    queryKey: ['labour-earned-invoices', params, company, drillFactory],
+    queryFn: () =>
+      getJson<{ invoices: Invoice[] }>(
+        `/api/dashboard/labour-earned/invoices?${params}&company=${company}&factory=${drillFactory!.id}${drillFactory!.month ? `&month=${drillFactory!.month}` : ''}`,
+      ),
+    enabled: company != null && drillFactory != null,
+  });
+  const itemsQ = useQuery({
+    queryKey: ['labour-earned-items', company, drillInvoice?.invId, metalType],
+    queryFn: () => getJson<{ items: Item[] }>(`/api/dashboard/labour-earned/items?company=${company}&invId=${drillInvoice!.invId}${metalType ? `&metalType=${metalType}` : ''}`),
+    enabled: company != null && drillInvoice != null,
+  });
+
+  // Factory filter: the factories of the selected companies (all companies when none selected).
+  const factoryOptions = useMemo(
+    () => (d?.factoryOptions ?? []).filter((f) => companies.length === 0 || companies.includes(f.companyId)),
+    [d, companies],
+  );
+  useEffect(() => {
+    // Drop factories that no longer belong to the selected companies.
+    if (d && factories.some((id) => !factoryOptions.some((f) => f.id === id))) setFactories(factories.filter((id) => factoryOptions.some((f) => f.id === id)));
+  }, [d, factories, factoryOptions]);
+
+  const matrix = useMemo(() => (d ? buildMatrix(d, company, from, to) : null), [d, company, from, to]);
+  const names = useMemo(() => new Map((matrix?.columns ?? []).map((c) => [c.key, c.name])), [matrix]);
+  const companyName = (id: number | null) => companyOptions.find((c) => c.id === id)?.name ?? '';
+  const factoryName = (id: number) => d?.factories.find((f) => f.id === id)?.name ?? d?.factoryOptions.find((f) => f.id === id)?.name ?? '';
+
+  const chartData = useMemo(
+    () =>
+      matrix?.months.map((month, i) => {
+        const row: Record<string, string | number> = { month };
+        matrix.columns.forEach((c, j) => {
+          row[`L_${c.key}`] = matrix.cells[i][j]?.labour ?? 0;
+          row[`C_${c.key}`] = matrix.cells[i][j]?.chart ?? 0;
+        });
+        return row;
+      }) ?? [],
+    [matrix],
+  );
+
+  // Right-hand panel: one row per company / factory.
+  const panel = useMemo(() => {
+    if (!matrix || !d) return [];
+    return matrix.columns.map((c, j) => ({
+      ...c,
+      ...matrix.columnTotals[j],
+      factories: matrix.level === 'company' ? d.factories.filter((f) => f.companyId === c.key).length : null,
+    }));
+  }, [matrix, d]);
+  const panelMax = Math.max(1, ...panel.map((p) => Math.max(p.labour, p.chart)));
+
+  const drillTo = (key: number) => {
+    if (matrix?.level === 'company') {
+      setDrillCompany(key);
+      setDrillFactory(null);
+    } else setDrillFactory({ id: key, month: null });
+    setDrillInvoice(null);
   };
-  const reset = () => {
-    setFrom(defaultFrom());
-    setTo('');
-    setFactory('');
-    setProductType('');
-    setJobCategory(DEFAULT_JOB_CATEGORY);
-    setMetalType('');
-  };
-  const inputClass = 'px-2.5 py-1.5 border border-slate-300 rounded-lg text-sm focus:ring-2 focus:ring-amber-500 focus:border-amber-500';
+
+  const metalLabel = METAL_TYPES.find((t) => t.code === metalType)?.label ?? 'All';
+  const filterSummary = [
+    `${fyLabel(fy)}: ${periodLabel(from)} – ${periodLabel(to)}`,
+    companies.length ? companies.map(companyName).join(', ') : `All companies (${companyOptions.length})`,
+    factories.length ? `${factories.length} factor${factories.length === 1 ? 'y' : 'ies'}` : 'All factories',
+    `Metal: ${metalLabel}`,
+  ];
+  const exportUrl = `/api/dashboard/labour-earned?${params}&format=xlsx${company != null ? `&company=${company}` : ''}`;
+  const drillInvoices = invoicesQ.data?.invoices ?? [];
+  const invTotal = drillInvoices.reduce((s, x) => ({ labour: s.labour + x.labour, chart: s.chart + x.chart }), { labour: 0, chart: 0 });
+  const items = itemsQ.data?.items ?? [];
+  const itemTotal = items.reduce((s, x) => ({ labour: s.labour + x.labour, chart: s.chart + x.chart }), { labour: 0, chart: 0 });
 
   return (
-    <div className="space-y-4 max-w-7xl">
-      <div className="flex flex-wrap items-end justify-between gap-2">
-        <div>
-          <h1 className="text-2xl font-bold text-slate-900">Dashboard</h1>
-          <p className="text-sm text-slate-500">
-            Factory invoices and invoice labour vs {d ? d.chart.name : 'the price chart'} — figures match the Labour vs Chart report for the same filters.
-          </p>
-        </div>
-        <button onClick={() => q.refetch()} className="text-xs text-slate-500 hover:text-amber-700">
-          {q.isFetching ? 'Updating…' : `As of ${q.dataUpdatedAt ? new Date(q.dataUpdatedAt).toLocaleTimeString() : '—'} · refresh`}
-        </button>
+    <div className="space-y-4 max-w-[90rem]">
+      <div>
+        <h1 className="text-2xl font-bold text-slate-900">Dashboard</h1>
+        <h2 className="text-sm font-semibold text-slate-700">Labour Earned vs Chart Calculated</h2>
+        <p className="text-sm text-slate-500">
+          Labour billed on factory invoice items against the factory price chart&apos;s labour for the same items, by invoice month — across companies.
+        </p>
       </div>
 
-      {/* Filters — apply to every section */}
+      {/* Filters */}
       <div className="bg-white rounded-xl border border-slate-200 px-4 py-3 flex flex-wrap items-end gap-3">
-        <label className="text-sm"><span className="block text-xs text-slate-500 mb-1">From date</span>
-          <input type="date" value={from} max={to || undefined} onChange={(e) => setFrom(e.target.value)} className={inputClass} />
-        </label>
-        <label className="text-sm"><span className="block text-xs text-slate-500 mb-1">To date</span>
-          <input type="date" value={to} min={from || undefined} onChange={(e) => setTo(e.target.value)} className={inputClass} />
-        </label>
-        <label className="text-sm"><span className="block text-xs text-slate-500 mb-1">Factory</span>
-          <select value={factory} onChange={(e) => setFactory(e.target.value)} className={`${inputClass} max-w-[14rem]`}>
-            <option value="">All factories</option>
-            {d?.filterOptions.factories.map((f) => <option key={f.id} value={String(f.id)}>{f.name}</option>)}
-          </select>
-        </label>
-        <label className="text-sm"><span className="block text-xs text-slate-500 mb-1">Product type</span>
-          <select value={productType} onChange={(e) => setProductType(e.target.value)} className={`${inputClass} max-w-[14rem]`}>
-            <option value="">All product types</option>
-            {d?.filterOptions.productTypes.map((p) => <option key={p} value={p}>{p}</option>)}
-          </select>
-        </label>
-        <label className="text-sm"><span className="block text-xs text-slate-500 mb-1">Metal type</span>
-          <select value={metalType} onChange={(e) => setMetalType(e.target.value)} className={`${inputClass} max-w-[12rem]`} title="From the metal lots on each item: gold colour comes from the lot code (14KW, 14KY, 14KTT…)">
-            <option value="">All metal types</option>
+        <PeriodFilter value={period} onChange={setPeriod} />
+        <MultiSelect label="Company" options={companyOptions} value={companies} onChange={(v) => { setCompanies(v); clearDrill(); }} />
+        <MultiSelect label="Factory" options={factoryOptions} value={factories} onChange={(v) => { setFactories(v); setDrillFactory(null); setDrillInvoice(null); }} />
+        <label className="text-sm">
+          <span className="block text-xs text-slate-500 mb-0.5">Metal Type</span>
+          <select value={metalType} onChange={(e) => setMetalType(e.target.value)} className={`${inputClass} w-44`}>
+            <option value="">All</option>
             {METAL_TYPES.map((t) => <option key={t.code} value={t.code}>{t.label}</option>)}
           </select>
         </label>
-        <label className="text-sm"><span className="block text-xs text-slate-500 mb-1">Job category</span>
-          <select value={jobCategory} onChange={(e) => setJobCategory(e.target.value)} className={`${inputClass} max-w-[12rem]`}>
-            <option value="">All job categories</option>
-            {d?.filterOptions.jobCategories.map((c) => <option key={c} value={c}>{c}</option>)}
-          </select>
-        </label>
-        <button onClick={reset} className="text-sm text-slate-500 hover:text-amber-700 pb-1.5">Reset</button>
+        <button onClick={reset} className="px-3 py-1.5 text-sm rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-50">Reset Filters</button>
+        {q.isFetching && !refreshing ? <span className="text-xs text-slate-400 pb-2">Loading…</span> : <span className="pb-2 ml-auto"><DataAsOf loadedAt={d?.loadedAt} onRefresh={refresh} refreshing={refreshing} /></span>}
       </div>
 
-      {q.isError && <p className="text-sm text-red-600">{(q.error as Error).message}</p>}
-      {q.isLoading && <p className="text-sm text-slate-500">Comparing invoice lines with the chart…</p>}
+      {q.isError && <div className="bg-red-50 border border-red-200 text-red-700 rounded-xl px-4 py-3 text-sm">{(q.error as Error).message}</div>}
+      {d && d.currencies.length > 1 && (
+        <div className="bg-amber-50 border border-amber-200 text-amber-800 rounded-xl px-4 py-2 text-sm">
+          The selected companies use charts in different currencies ({d.currencies.join(', ')}) — totals across them mix currencies.
+        </div>
+      )}
 
-      {d && (
-        <div className={`space-y-4 ${q.isFetching ? 'opacity-60' : ''}`}>
-          {/* 1. Headline */}
-          <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
-            <Tile label="Total invoice labour" sub={`${d.status.lines.toLocaleString()} lines`} href={report()}>{fmtNum(d.headline.totalLabour, 0)} <span className="text-sm font-normal text-slate-500">{cur}</span></Tile>
-            <Tile label="Compared labour" sub={`Coverage ${d.headline.coveragePct ?? '—'}% of all labour`} href={report()}>{fmtNum(d.headline.invoiced, 0)}</Tile>
-            <Tile label="Chart labour" sub="For the compared labour" href={report()}>{fmtNum(d.headline.chart, 0)}</Tile>
-            <Tile label="Difference" sub={<span className={diffClass(d.headline.differencePct)}>{signed(d.headline.differencePct)} of chart</span>} href={report()}>
-              <span className={diffClass(d.headline.difference)}>{fmtNum(d.headline.difference, 0)}</span>
-            </Tile>
-            <Tile label="Lines over chart" sub={`${d.status.under.toLocaleString()} under · ${d.status.inLine.toLocaleString()} within ±5% · ${d.status.notComparable.toLocaleString()} not comparable`} href={report({ status: 'OVER', tab: 'lines' })}>
-              {d.status.over.toLocaleString()} <span className="text-sm font-normal text-slate-500">of {d.status.comparable.toLocaleString()}</span>
-            </Tile>
-          </div>
+      {/* Summary cards */}
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+        <Card
+          label="Total Labour Earned"
+          swatch="#2563eb"
+          value={d ? <>{compact(d.totals.labour)} <span className="text-sm font-normal text-slate-500">{currency}</span></> : '—'}
+          sub={d ? `${fmtNum(d.totals.labour)} ${currency} · ${fmtNum(d.totals.comparedItems, 0)} of ${fmtNum(d.totals.items, 0)} items compared` : undefined}
+        />
+        <Card
+          label="Total Chart Calculated"
+          swatch="#ea580c"
+          value={d ? <>{compact(d.totals.chart)} <span className="text-sm font-normal text-slate-500">{currency}</span></> : '—'}
+          sub={d ? `${fmtNum(d.totals.chart)} ${currency}` : undefined}
+        />
+        <Card
+          label="Applied Filters"
+          value={<span className="text-sm font-normal text-slate-700 leading-snug block">{filterSummary.map((s) => <span key={s} className="block">{s}</span>)}</span>}
+        />
+      </div>
+      {d && d.totals.uncompared !== 0 && (
+        <p className="text-xs text-slate-500 -mt-1">
+          Not in either amount: {fmtNum(d.totals.uncompared)} {currency} of invoice labour the chart can&apos;t price (silver / platinum, other currency, processes not in the chart). See the Labour vs Chart report for the detail.
+        </p>
+      )}
 
-          {/* 2. Factory invoices */}
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-            <Tile label="Factory invoices" sub={`${d.factoryInvoices.thisMonth} this month · whole invoices in the period`} href="/dashboard/factory-invoices">{d.factoryInvoices.count.toLocaleString()}</Tile>
-            <Tile label="Invoiced amount"><Amounts list={d.factoryInvoices.amount} /></Tile>
-            <Tile label="Paid"><Amounts list={d.factoryInvoices.paid} /></Tile>
-            <Tile label="Outstanding" sub={`${d.factoryInvoices.openCount.toLocaleString()} unpaid or part-paid invoices`}><Amounts list={d.factoryInvoices.outstanding} /></Tile>
-          </div>
+      {/* Breadcrumb */}
+      <nav className="flex items-center gap-1 text-sm">
+        {companies.length !== 1 ? (
+          <button onClick={clearDrill} className={company == null ? 'font-semibold text-slate-900' : 'text-amber-700 hover:underline'}>All companies</button>
+        ) : null}
+        {company != null && (
+          <>
+            {companies.length !== 1 && <ChevronRightIcon className="h-4 w-4 text-slate-400" />}
+            <button onClick={() => { setDrillFactory(null); setDrillInvoice(null); }} className={drillFactory == null ? 'font-semibold text-slate-900' : 'text-amber-700 hover:underline'}>
+              {companyName(company)}
+            </button>
+          </>
+        )}
+        {drillFactory && (
+          <>
+            <ChevronRightIcon className="h-4 w-4 text-slate-400" />
+            <button onClick={() => setDrillInvoice(null)} className={drillInvoice == null ? 'font-semibold text-slate-900' : 'text-amber-700 hover:underline'}>
+              {factoryName(drillFactory.id)}{drillFactory.month ? ` · ${monthLabel(drillFactory.month)}` : ''}
+            </button>
+          </>
+        )}
+        {drillInvoice && (
+          <>
+            <ChevronRightIcon className="h-4 w-4 text-slate-400" />
+            <span className="font-semibold text-slate-900">{drillInvoice.invNo}</span>
+          </>
+        )}
+      </nav>
 
-          {/* 3. By factory */}
-          <Section title="Difference by factory" sub={`Compared labour vs chart, ${cur} · the chart's own factory (Wilson) should sit near 0%`}>
-            <DiffBars rows={d.byFactory} label={(r) => r.name} href={(r) => report({ factory: String(r.factoryId) })} currency={cur} />
-          </Section>
-
-          {/* By metal type */}
-          <Section title="Difference by metal type" sub={`Compared labour vs chart per item metal (Gold, Gold 2 Tone, Silver…), ${cur}`}>
-            <DiffBars rows={d.byMetalType} label={(r) => `${r.label} (${r.lines.toLocaleString()})`} href={(r) => report({ metalType: r.metalType })} currency={cur} />
-          </Section>
-
-          {/* 6. Trend */}
-          <Section title="Trend by month" sub={`Compared labour and chart labour per invoice month, ${cur}`}>
-            {d.byMonth.length === 0 ? (
-              <p className="text-sm text-slate-500">Nothing compared for these filters.</p>
-            ) : (
-              <div className="h-64">
-                <ResponsiveContainer width="100%" height="100%">
-                  <LineChart data={d.byMonth} margin={{ top: 8, right: 16, bottom: 0, left: 8 }}>
-                    <CartesianGrid stroke="#e2e8f0" vertical={false} />
-                    <XAxis dataKey="month" tick={{ fontSize: 12, fill: '#64748b' }} tickLine={false} axisLine={{ stroke: '#cbd5e1' }} />
-                    <YAxis tick={{ fontSize: 12, fill: '#64748b' }} tickLine={false} axisLine={false} width={64} tickFormatter={(v: number) => fmtNum(v, 0)} />
-                    <Tooltip formatter={(v) => `${fmtNum(Number(v), 0)} ${cur}`} labelFormatter={(m) => `Invoice month ${m}`} />
-                    <Legend wrapperStyle={{ fontSize: 12 }} />
-                    <Line type="monotone" dataKey="invoiced" name="Invoiced (compared)" stroke={INVOICED} strokeWidth={2} dot={{ r: 3 }} activeDot={{ r: 5 }} />
-                    <Line type="monotone" dataKey="chart" name="Chart" stroke={CHART} strokeWidth={2} dot={{ r: 3 }} activeDot={{ r: 5 }} />
-                  </LineChart>
-                </ResponsiveContainer>
-              </div>
-            )}
-          </Section>
-
-          <div className="grid lg:grid-cols-2 gap-4">
-            {/* 4. Labour type */}
-            <Section title="Difference by labour type" sub={`What the factories charge more or less for, ${cur}`}>
-              <DiffBars rows={d.byLabourType} label={(r) => r.labourType} href={() => report({ tab: 'jobwork' })} currency={cur} />
-            </Section>
-            {/* 5. Product type */}
-            <Section title="Difference by product type" sub={`Compared labour vs chart, ${cur}`}>
-              <DiffBars rows={d.byProductType} label={(r) => r.productType} href={(r) => report({ productType: r.productType })} currency={cur} />
-            </Section>
-          </div>
-
-          {/* 7. Top over-charged */}
-          <Section title="Top over-charged jewellery" sub={`The 10 lines furthest above the chart, ${cur}`} action={<Link href={report({ status: 'OVER', tab: 'lines' })} className="text-xs text-amber-700 hover:underline">All lines over chart →</Link>}>
-            {d.topLines.length === 0 ? (
-              <p className="text-sm text-slate-500">No line is over the chart.</p>
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-sm">
-                  <thead className="text-xs text-slate-500 text-left">
-                    <tr>
-                      {['Invoice', 'Date', 'Jewellery', 'Bag', 'SKU', 'Metal type', 'Factory'].map((h) => <th key={h} className="font-medium pb-1.5 pr-3">{h}</th>)}
-                      {['Invoiced', 'Chart', 'Difference', 'Diff %'].map((h) => <th key={h} className="font-medium pb-1.5 pl-3 text-right">{h}</th>)}
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {d.topLines.map((r) => (
-                      <tr key={r.invDetId} className="hover:bg-slate-50">
-                        <td className="py-1.5 pr-3 whitespace-nowrap"><Link href={`/dashboard/factory-invoices/${r.invId}`} className="text-amber-700 hover:underline">{r.invNo}</Link></td>
-                        <td className="py-1.5 pr-3 whitespace-nowrap">{fmtDate(r.invDt)}</td>
-                        <td className="py-1.5 pr-3 whitespace-nowrap"><Link href={report({ jewNo: r.jewNo, tab: 'jobwork' })} className="text-amber-700 hover:underline">{r.jewNo}</Link></td>
-                        <td className="py-1.5 pr-3 whitespace-nowrap">{r.bagNo ?? '—'}</td>
-                        <td className="py-1.5 pr-3 whitespace-nowrap">{r.skuNo ?? '—'}</td>
-                        <td className="py-1.5 pr-3 whitespace-nowrap">{r.metalType}</td>
-                        <td className="py-1.5 pr-3">{r.factory}</td>
-                        <td className="py-1.5 pl-3 text-right tabular-nums">{fmtNum(r.invoiced)}</td>
-                        <td className="py-1.5 pl-3 text-right tabular-nums">{fmtNum(r.chart)}</td>
-                        <td className="py-1.5 pl-3 text-right tabular-nums text-red-700">{fmtNum(r.difference)}</td>
-                        <td className="py-1.5 pl-3 text-right tabular-nums text-red-700">{signed(r.differencePct)}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </Section>
-
-          <div className="grid lg:grid-cols-3 gap-4">
-            {/* 8. Outstanding over chart */}
-            <div className="lg:col-span-2">
-              <Section title="Unpaid invoices over chart" sub="Unpaid or part-paid invoices, largest chart difference first — check before releasing payment">
-                {d.outstandingOverChart.length === 0 ? (
-                  <p className="text-sm text-slate-500">No unpaid invoice is over the chart.</p>
-                ) : (
-                  <table className="w-full text-sm">
-                    <thead className="text-xs text-slate-500 text-left">
-                      <tr>
-                        {['Invoice', 'Date', 'Factory', 'Status'].map((h) => <th key={h} className="font-medium pb-1.5 pr-3">{h}</th>)}
-                        {['Outstanding', 'Compared', 'Chart', 'Difference'].map((h) => <th key={h} className="font-medium pb-1.5 pl-3 text-right">{h}</th>)}
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100">
-                      {d.outstandingOverChart.map((r) => (
-                        <tr key={r.invId} className="hover:bg-slate-50">
-                          <td className="py-1.5 pr-3 whitespace-nowrap"><Link href={`/dashboard/factory-invoices/${r.invId}`} className="text-amber-700 hover:underline">{r.invNo}</Link></td>
-                          <td className="py-1.5 pr-3 whitespace-nowrap">{fmtDate(r.invDt)}</td>
-                          <td className="py-1.5 pr-3">{r.factory}</td>
-                          <td className="py-1.5 pr-3 whitespace-nowrap">{r.paymentStatus === 'PARTPAID' ? 'Part paid' : 'Unpaid'}</td>
-                          <td className="py-1.5 pl-3 text-right tabular-nums">{fmtNum(r.outstanding)} <span className="text-xs text-slate-500">{r.currency}</span></td>
-                          <td className="py-1.5 pl-3 text-right tabular-nums">{fmtNum(r.comparedInvoiced)}</td>
-                          <td className="py-1.5 pl-3 text-right tabular-nums">{fmtNum(r.chart)}</td>
-                          <td className="py-1.5 pl-3 text-right tabular-nums text-red-700">{fmtNum(r.difference)}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                )}
-              </Section>
-            </div>
-            {/* 9. CAD */}
-            <Section title="CAD vs model making" sub="Against the chart's model-making range per style — not in the totals">
-              {d.cad.rows === 0 ? (
-                <p className="text-sm text-slate-500">No CAD charged in this period.</p>
+      {/* Chart + company / factory panel */}
+      {matrix && (
+        <div className="grid grid-cols-1 xl:grid-cols-3 gap-4">
+          <div className="xl:col-span-2">
+            <Section
+              title="Month-wise Labour Earned vs Chart Calculated"
+              sub={`Per month: blue = Labour Earned, orange = Chart Calculated, stacked by ${matrix.level}. ${currency}`}
+            >
+              {matrix.columns.length === 0 ? (
+                <p className="text-sm text-slate-500">No invoice items for these filters.</p>
               ) : (
-                <dl className="text-sm space-y-1.5">
-                  <div className="flex justify-between"><dt>CAD rows</dt><dd className="tabular-nums">{d.cad.rows.toLocaleString()} · {fmtNum(d.cad.invoiced, 0)} {cur}</dd></div>
-                  <div className="flex justify-between"><dt>Above range</dt><dd className="tabular-nums font-medium text-red-700">{d.cad.above.toLocaleString()}</dd></div>
-                  <div className="flex justify-between"><dt>Within range</dt><dd className="tabular-nums">{d.cad.within.toLocaleString()}</dd></div>
-                  <div className="flex justify-between"><dt>Below range</dt><dd className="tabular-nums">{d.cad.below.toLocaleString()}</dd></div>
-                  <div className="pt-1"><Link href={report({ tab: 'jobwork' })} className="text-xs text-amber-700 hover:underline">See CAD rows in Job Work →</Link></div>
-                </dl>
+                <>
+                  <div className="h-80">
+                    <ResponsiveContainer width="100%" height="100%">
+                      <BarChart data={chartData} barGap={2} barCategoryGap="18%">
+                        <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e2e8f0" />
+                        <XAxis dataKey="month" tickFormatter={(m: string) => monthLabel(m).replace(' 20', " '")} tick={{ fontSize: 11 }} />
+                        <YAxis tickFormatter={(v: number) => compact(v)} tick={{ fontSize: 11 }} width={56} />
+                        <Tooltip shared={false} cursor={{ fill: '#f8fafc' }} content={<SegmentTooltip names={names} currency={currency} />} />
+                        {matrix.columns.map((c) => (
+                          <Bar key={`L_${c.key}`} dataKey={`L_${c.key}`} stackId="labour" fill={blue(c.index)} isAnimationActive={false} />
+                        ))}
+                        {matrix.columns.map((c) => (
+                          <Bar key={`C_${c.key}`} dataKey={`C_${c.key}`} stackId="chart" fill={orange(c.index)} isAnimationActive={false} />
+                        ))}
+                      </BarChart>
+                    </ResponsiveContainer>
+                  </div>
+                  <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-600">
+                    {matrix.columns.map((c) => (
+                      <span key={c.key} className="flex items-center gap-1">
+                        <span className="h-2.5 w-2.5 rounded-sm" style={{ background: blue(c.index) }} />
+                        <span className="h-2.5 w-2.5 rounded-sm" style={{ background: orange(c.index) }} />
+                        {c.name}
+                      </span>
+                    ))}
+                  </div>
+                </>
               )}
             </Section>
           </div>
-
-          {/* 10. Data quality */}
-          <Section title="Data quality — what isn't compared" sub={`${fmtNum(d.dataQuality.uncompared, 0)} ${cur} of invoice labour has no chart counterpart for these filters`}>
-            <div className="grid md:grid-cols-3 gap-6 text-sm">
-              <div>
-                <h3 className="text-xs font-semibold text-slate-500 uppercase mb-1.5">Labour with no chart row</h3>
-                {d.dataQuality.notInChart.length === 0 ? <p className="text-slate-500">None</p> : (
-                  <ul className="space-y-1">{d.dataQuality.notInChart.map((x) => <li key={x.process} className="flex justify-between gap-3"><span>{x.process}</span><span className="tabular-nums">{fmtNum(x.amount, 0)}</span></li>)}</ul>
-                )}
-              </div>
-              <div>
-                <h3 className="text-xs font-semibold text-slate-500 uppercase mb-1.5">Metal labour the chart can&apos;t price</h3>
-                {d.dataQuality.metalNotPriced.length === 0 ? <p className="text-slate-500">None</p> : (
-                  <ul className="space-y-1">{d.dataQuality.metalNotPriced.map((x) => <li key={x.reason} className="flex justify-between gap-3"><span>{x.reason} <span className="text-slate-500">({x.lines.toLocaleString()} lines)</span></span><span className="tabular-nums">{fmtNum(x.invoiced, 0)}</span></li>)}</ul>
-                )}
-              </div>
-              <div>
-                <h3 className="text-xs font-semibold text-slate-500 uppercase mb-1.5">Stones the chart can&apos;t price</h3>
-                {d.dataQuality.stoneIssues.length === 0 ? <p className="text-slate-500">None</p> : (
-                  <ul className="space-y-1">{d.dataQuality.stoneIssues.map((x) => <li key={x.reason} className="flex justify-between gap-3"><span>{x.reason}</span><span className="tabular-nums">{x.lots.toLocaleString()} lots</span></li>)}</ul>
-                )}
-                <p className="mt-2 text-xs text-slate-500">
-                  Customer stone corrections:{' '}
-                  {d.dataQuality.stoneCorrections ? `${d.dataQuality.stoneCorrections.fileName} (${fmtDate(d.dataQuality.stoneCorrections.uploadedAt)})` : <span className="text-amber-700">none uploaded for this company</span>}
-                  {' · '}<Link href="/dashboard/reports/labour-vs-chart" className="text-amber-700 hover:underline">upload in Labour vs Chart</Link>
-                </p>
-              </div>
+          <Section
+            title={matrix.level === 'company' ? 'Company-wise summary' : `${companyName(company)} — factory-wise`}
+            sub={matrix.level === 'company' ? 'Click a company to see its factories' : 'Click a factory to see its invoices'}
+          >
+            <div className="space-y-3">
+              {panel.map((p) => (
+                <button key={p.key} onClick={() => drillTo(p.key)} className="block w-full text-left group">
+                  <div className="flex items-baseline justify-between gap-2 text-sm">
+                    <span className="font-medium text-slate-800 group-hover:text-amber-700 truncate">{p.name}</span>
+                    {p.factories != null && <span className="text-xs text-slate-500 shrink-0">{p.factories} factor{p.factories === 1 ? 'y' : 'ies'}</span>}
+                  </div>
+                  <div className="mt-1 space-y-0.5">
+                    {([['labour', blue(p.index), 'Labour'], ['chart', orange(p.index), 'Chart']] as const).map(([k, color, l]) => (
+                      <div key={k} className="flex items-center gap-2 text-xs">
+                        <span className="w-10 text-slate-500">{l}</span>
+                        <div className="flex-1 h-3 bg-slate-100 rounded-sm overflow-hidden">
+                          <div className="h-full rounded-sm" style={{ width: `${(p[k] / panelMax) * 100}%`, background: color }} />
+                        </div>
+                        <span className="w-24 text-right tabular-nums text-slate-700" title={`${fmtNum(p[k])} ${currency}`}>{fmtNum(p[k], 0)}</span>
+                      </div>
+                    ))}
+                  </div>
+                </button>
+              ))}
+              {panel.length === 0 && <p className="text-sm text-slate-500">Nothing to show.</p>}
             </div>
           </Section>
         </div>
+      )}
+
+      {/* Month-wise matrix */}
+      {matrix && matrix.columns.length > 0 && (
+        <Section
+          title={`Month-wise detail — by ${matrix.level}`}
+          sub={`${currency}. — = no postings that month; 0.00 = items invoiced but nothing to compare. ${matrix.level === 'factory' ? 'Click an amount to see its invoices.' : 'Click a company to see its factories.'}`}
+          action={
+            <a href={exportUrl} className="flex items-center gap-1 text-xs text-amber-700 hover:underline shrink-0">
+              <ArrowDownTrayIcon className="h-4 w-4" /> Export to Excel
+            </a>
+          }
+        >
+          <MatrixTable
+            m={matrix}
+            onColumn={drillTo}
+            onCell={matrix.level === 'factory' ? (key, month) => { setDrillFactory({ id: key, month }); setDrillInvoice(null); } : undefined}
+          />
+        </Section>
+      )}
+
+      {/* Level 3: invoices */}
+      {drillFactory && !drillInvoice && (
+        <Section
+          title={`Invoices — ${factoryName(drillFactory.id)}${drillFactory.month ? `, ${monthLabel(drillFactory.month)}` : ''}`}
+          sub="Click an invoice to see its items"
+          action={drillFactory.month ? <button onClick={() => setDrillFactory({ ...drillFactory, month: null })} className="text-xs text-amber-700 hover:underline">All months</button> : undefined}
+        >
+          {invoicesQ.isLoading ? (
+            <p className="text-sm text-slate-500">Loading…</p>
+          ) : (
+            <table className="w-full text-sm">
+              <thead className="text-xs text-slate-500">
+                <tr>
+                  <th className="text-left font-medium pb-1.5">Invoice</th>
+                  <th className="text-left font-medium pb-1.5">Date</th>
+                  <th className="text-right font-medium pb-1.5">Items (compared)</th>
+                  <th className="text-right font-medium pb-1.5">Labour Earned</th>
+                  <th className="text-right font-medium pb-1.5">Chart Calculated</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {drillInvoices.map((x) => (
+                  <tr key={x.invId} className="hover:bg-slate-50">
+                    <td className="py-1.5">
+                      <button onClick={() => setDrillInvoice({ invId: x.invId, invNo: x.invNo })} className="text-amber-700 hover:underline">{x.invNo}</button>
+                    </td>
+                    <td className="py-1.5">{fmtDate(x.invDt)}</td>
+                    <td className="py-1.5 text-right tabular-nums">{x.items} ({x.compared})</td>
+                    <td className="py-1.5 text-right tabular-nums">{fmtNum(x.labour)}</td>
+                    <td className="py-1.5 text-right tabular-nums">{fmtNum(x.chart)}</td>
+                  </tr>
+                ))}
+                <tr className="font-semibold border-t border-slate-300">
+                  <td className="py-1.5" colSpan={3}>Total ({drillInvoices.length} invoices)</td>
+                  <td className="py-1.5 text-right tabular-nums">{fmtNum(invTotal.labour)}</td>
+                  <td className="py-1.5 text-right tabular-nums">{fmtNum(invTotal.chart)}</td>
+                </tr>
+              </tbody>
+            </table>
+          )}
+        </Section>
+      )}
+
+      {/* Level 4: items */}
+      {drillInvoice && (
+        <Section title={`Items — ${drillInvoice.invNo}`} sub="Labour Earned is only the labour the chart prices; the last column is all labour on the item">
+          {itemsQ.isLoading ? (
+            <p className="text-sm text-slate-500">Loading…</p>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm">
+                <thead className="text-xs text-slate-500">
+                  <tr>
+                    <th className="text-left font-medium pb-1.5">Jewellery</th>
+                    <th className="text-left font-medium pb-1.5">SKU</th>
+                    <th className="text-left font-medium pb-1.5">Bag</th>
+                    <th className="text-left font-medium pb-1.5">Product type</th>
+                    <th className="text-left font-medium pb-1.5">Metal</th>
+                    <th className="text-right font-medium pb-1.5">Qty</th>
+                    <th className="text-right font-medium pb-1.5">Labour Earned</th>
+                    <th className="text-right font-medium pb-1.5">Chart Calculated</th>
+                    <th className="text-right font-medium pb-1.5">All labour</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {items.map((x) => (
+                    <tr key={x.invDetId} className={x.compared ? '' : 'text-slate-400'}>
+                      <td className="py-1.5">{x.jewNo}</td>
+                      <td className="py-1.5">{x.skuNo ?? '—'}</td>
+                      <td className="py-1.5">{x.bagNo ?? '—'}</td>
+                      <td className="py-1.5">{x.productType ?? '—'}</td>
+                      <td className="py-1.5">{x.metalType}</td>
+                      <td className="py-1.5 text-right tabular-nums">{fmtNum(x.qty, 0)}</td>
+                      <td className="py-1.5 text-right tabular-nums">{x.compared ? fmtNum(x.labour) : 'not compared'}</td>
+                      <td className="py-1.5 text-right tabular-nums">{x.compared ? fmtNum(x.chart) : '—'}</td>
+                      <td className="py-1.5 text-right tabular-nums">{fmtNum(x.totalLabour)}</td>
+                    </tr>
+                  ))}
+                  <tr className="font-semibold border-t border-slate-300">
+                    <td className="py-1.5" colSpan={6}>Total ({items.length} items)</td>
+                    <td className="py-1.5 text-right tabular-nums">{fmtNum(itemTotal.labour)}</td>
+                    <td className="py-1.5 text-right tabular-nums">{fmtNum(itemTotal.chart)}</td>
+                    <td className="py-1.5 text-right tabular-nums">{fmtNum(items.reduce((s, x) => s + x.totalLabour, 0))}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          )}
+        </Section>
       )}
     </div>
   );

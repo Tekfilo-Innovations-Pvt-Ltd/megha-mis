@@ -156,16 +156,22 @@ export interface PriceChartSummary {
   name: string;
   factoryLabel: string;
   effectiveDate: string;
+  metal: string;
   defaultFor: number[];
   updatedAt: string;
 }
 
 // The chart a company's reports use when none is picked: one listing the
-// company in defaultFor, else the newest chart that lists no companies.
-export function defaultChartFor<T extends Pick<PriceChartSummary, 'code' | 'defaultFor'>>(charts: T[], companyId: number | null): T | undefined {
+// company in defaultFor, else the newest gold chart that lists no companies,
+// else the newest chart that lists no companies. (A Silver chart made from the
+// gold one — scripts/make-metal-chart.ts — has the same date; it must not take
+// over as everyone's default.)
+export function defaultChartFor<T extends Pick<PriceChartSummary, 'code' | 'defaultFor'> & { metal?: string }>(charts: T[], companyId: number | null): T | undefined {
+  const open = charts.filter((c) => c.defaultFor.length === 0);
   return (
     (companyId != null ? charts.find((c) => c.defaultFor.includes(companyId)) : undefined) ??
-    charts.find((c) => c.defaultFor.length === 0) ??
+    open.find((c) => (c.metal ?? 'GOLD').toUpperCase() === 'GOLD') ??
+    open[0] ??
     charts[0]
   );
 }
@@ -186,6 +192,7 @@ export async function listPriceCharts(): Promise<PriceChartSummary[]> {
         name: chart.name,
         factoryLabel: chart.factoryLabel,
         effectiveDate: chart.effectiveDate,
+        metal: chart.metal,
         defaultFor: chart.defaultFor ?? [],
         updatedAt: stat.mtime.toISOString(),
       };
